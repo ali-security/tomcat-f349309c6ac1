@@ -24,6 +24,8 @@ import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.io.OutputStreamWriter;
 import java.io.PrintWriter;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
@@ -1049,6 +1051,53 @@ public class TestRequest extends TomcatBaseTest {
         String[] remaining = uploadDir.list();
         Assert.assertNotNull(remaining);
         Assert.assertEquals(Arrays.toString(remaining), 0, remaining.length);
+    }
+
+
+    /*
+     * CVE-2025-52520. The size of multipart form fields was accumulated in an int so a single part larger than 2GB
+     * could wrap the total and bypass maxPostSize. Sending a part that large is not practical in a unit test so the
+     * accounting used by Request.parseParts() is exercised directly with such a size.
+     */
+    @Test
+    public void testMultipartPostSizeAccountingNoOverflow() throws Exception {
+        Method addExact = Request.class.getDeclaredMethod("addExact", long.class, long.class);
+        addExact.setAccessible(true);
+
+        int maxPostSize = 2 * 1024 * 1024;
+        // A 4GB + 16 byte value for a form field named "a"
+        String name = "a";
+        long partSize = (1L << 32) + 16;
+
+        // The previous int based accounting wraps to a value below the limit
+        int wrapped = 0;
+        wrapped += name.getBytes(StandardCharsets.UTF_8).length;
+        wrapped++;
+        wrapped += partSize;
+        wrapped++;
+        Assert.assertTrue(wrapped <= maxPostSize);
+
+        // The accounting used by parseParts() must not wrap
+        long postSize = 0;
+        postSize = invokeAddExact(addExact, postSize, name.getBytes(StandardCharsets.UTF_8).length);
+        postSize = invokeAddExact(addExact, postSize, 1);
+        postSize = invokeAddExact(addExact, postSize, partSize);
+        postSize = invokeAddExact(addExact, postSize, 1);
+        Assert.assertEquals(partSize + 3, postSize);
+        Assert.assertTrue(postSize > maxPostSize);
+
+        // Overflow of the long accumulator is detected rather than wrapping
+        try {
+            invokeAddExact(addExact, Long.MAX_VALUE - 1, partSize);
+            Assert.fail("Overflow not detected");
+        } catch (InvocationTargetException ite) {
+            Assert.assertTrue(ite.getCause() instanceof ArithmeticException);
+        }
+    }
+
+
+    private static long invokeAddExact(Method addExact, long x, long y) throws Exception {
+        return ((Long) addExact.invoke(null, Long.valueOf(x), Long.valueOf(y))).longValue();
     }
 
 
